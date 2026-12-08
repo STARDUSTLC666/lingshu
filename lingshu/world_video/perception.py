@@ -145,6 +145,43 @@ def _patch_detail(patch):
     return cv2.mean(cv2.absdiff(patch, cv2.blur(patch, (3, 3))))[0]
 
 
+def box_appearance_signature(frame, box):
+    """Extract a lightweight 32-dim pure-CPU top/bottom HSV appearance signature for Re-ID."""
+    import cv2
+
+    if frame is None or getattr(frame, "ndim", 0) != 3 or frame.shape[2] < 3:
+        return None
+    fh, fw = frame.shape[:2]
+    x, y, w, h = clip_box(box, fw, fh)
+    if w < 4 or h < 4:
+        return None
+    # Trim 10% border on larger boxes to reduce background bleed during crossings.
+    mx = int(w * 0.10) if w >= 12 else 0
+    my = int(h * 0.10) if h >= 12 else 0
+    crop = frame[y + my : y + h - my, x + mx : x + w - mx]
+    if crop.size == 0 or crop.shape[0] < 2 or crop.shape[1] < 2:
+        crop = frame[y : y + h, x : x + w]
+    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
+    mid = max(1, hsv.shape[0] // 2)
+    halves = (hsv[:mid], hsv[mid:] if hsv.shape[0] > 1 else hsv[:mid])
+    parts = []
+    for half in halves:
+        total_px = float(max(1, half.shape[0] * half.shape[1]))
+        sat_mask = (half[:, :, 1] >= 35).astype(np.uint8) * 255
+        h_hist = cv2.calcHist([half], [0], sat_mask, [8], [0, 180]).ravel() / total_px
+        s_hist = cv2.calcHist([half], [1], None, [4], [0, 256]).ravel() / total_px
+        v_hist = cv2.calcHist([half], [2], None, [4], [0, 256]).ravel() / total_px
+        parts.append(h_hist * 1.25)
+        parts.append(s_hist * 0.55)
+        parts.append(v_hist * 0.55)
+    vec = np.concatenate(parts).astype(np.float64)
+    norm = float(np.linalg.norm(vec))
+    if not math.isfinite(norm) or norm < 1e-6:
+        return None
+    vec = vec / norm
+    return [round(float(v), 4) for v in vec]
+
+
 class RegionTracker:
     """ViTTrack with an explicit serializable template and prior rectangle."""
 

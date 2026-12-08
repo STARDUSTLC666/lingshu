@@ -764,3 +764,265 @@ def test_gui_multi_roi_latent_occlusion_and_physics_review(tmp_path):
         assert any("物理规律" in text for text in labels)
     finally:
         root.destroy()
+
+
+def test_appearance_reid_and_hungarian_prevent_crossing_and_occlusion_id_swap():
+    cv2 = pytest.importorskip("cv2")
+    from lingshu.world_video.engine import _appearance_distance, _min_cost_assign
+    from lingshu.world_video.perception import box_appearance_signature
+
+    # 1) Hungarian global assignment avoids greedy trap where A->0 (0.1), A->1 (0.3), B->0 (0.2), B->1 (1.5)
+    assigned = _min_cost_assign([(0.1, "T00001", 0), (0.3, "T00001", 1), (0.2, "T00002", 0), (1.5, "T00002", 1)])
+    assert assigned == {1: "T00001", 0: "T00002"}
+
+    # 2) Render two distinctly colored objects crossing paths + brief occlusion (red/yellow vs blue/green)
+    def render_frame(ax, bx, hide_both=False):
+        frame = np.full((160, 260, 3), 120, dtype=np.uint8)
+        if not hide_both:
+            if ax is not None:
+                x = int(round(ax))
+                cv2.rectangle(frame, (x, 50), (x + 28, 70), (20, 20, 235), -1)   # bright red top (BGR)
+                cv2.rectangle(frame, (x, 70), (x + 28, 90), (20, 225, 240), -1)  # yellow bottom
+            if bx is not None:
+                x = int(round(bx))
+                cv2.rectangle(frame, (x, 52), (x + 28, 72), (235, 30, 20), -1)   # bright blue top
+                cv2.rectangle(frame, (x, 72), (x + 28, 92), (30, 210, 40), -1)   # green bottom
+        return frame
+
+    f0 = render_frame(40, 180)
+    sig_a = box_appearance_signature(f0, [40, 50, 28, 40])
+    sig_b = box_appearance_signature(f0, [180, 52, 28, 40])
+    assert sig_a is not None and sig_b is not None and len(sig_a) == 32
+    assert _appearance_distance(sig_a, sig_a) < 1e-4
+    assert _appearance_distance(sig_a, sig_b) > 0.70
+    assert box_appearance_signature(f0, [0, 0, 2, 2]) is None
+
+    # Crossing + sudden 2-frame occlusion where targets reverse direction (deceptive for pure geometry!)
+    w_reid = VideoWorld(260, 160)
+    w_geom = VideoWorld(260, 160)
+    id_reid_a = id_reid_b = None
+    for n in range(16):
+        if n < 6:
+            ax, bx = 60 + 8 * n, 152 - 8 * n
+        elif n in (6, 7):
+            # 2-frame mutual occlusion behind pillar; tracks have swapped/bounced back!
+            ax = bx = None
+        else:
+            # Target A (red/yellow) bounced back left, Target B (blue/green) bounced back right!
+            ax, bx = 104 - 6 * (n - 8), 108 + 6 * (n - 8)
+        frame = render_frame(ax, bx, hide_both=(ax is None))
+        dets_reid, dets_geom = [], []
+        if ax is not None:
+            ba = [ax, 50, 28, 40]
+            bb = [bx, 52, 28, 40]
+            sa = box_appearance_signature(frame, ba)
+            sb = box_appearance_signature(frame, bb)
+            dets_reid = [
+                {"label": "car", "box": ba, "score": 0.95, "appearance": sa},
+                {"label": "car", "box": bb, "score": 0.95, "appearance": sb},
+            ]
+            dets_geom = [
+                {"label": "car", "box": ba, "score": 0.95},
+                {"label": "car", "box": bb, "score": 0.95},
+            ]
+        r_reid = w_reid.step(n, n / 25.0, dets_reid)
+        r_geom = w_geom.step(n, n / 25.0, dets_geom)
+        # Internal appearance signature must NEVER leak into committed records!
+        for obj in r_reid["objects"]:
+            assert "appearance" not in obj
+        if n == 0:
+            id_reid_a = next(o["id"] for o in r_reid["objects"] if o["box"][0] < 100)
+            id_reid_b = next(o["id"] for o in r_reid["objects"] if o["box"][0] > 100)
+        if n == 15:
+            # With appearance Re-ID, A (now on left) keeps id_reid_a and B (now on right) keeps id_reid_b!
+            final_left = next(o["id"] for o in r_reid["objects"] if o["box"][0] < 100)
+            final_right = next(o["id"] for o in r_reid["objects"] if o["box"][0] > 100)
+            assert final_left == id_reid_a and final_right == id_reid_b
+            # Control without appearance swaps IDs because kinematic extrapolation crossed over!
+            geom_left = next(o["id"] for o in r_geom["objects"] if o["box"][0] < 100)
+            assert geom_left != id_reid_a
+
+    # Checkpoint state preserves appearance signatures cleanly
+    saved = json.loads(json.dumps(w_reid.state()))
+    restored = VideoWorld(260, 160, saved)
+    assert restored.tracks[id_reid_a]["appearance"] == w_reid.tracks[id_reid_a]["appearance"]
+
+
+def test_multi_target_mutual_occlusion_freezes_template_and_preserves_determinism(tmp_path):
+    cv2 = pytest.importorskip("cv2")
+    pytest.importorskip("onnxruntime")
+    from lingshu.world_video.native_tracker import NativeTracker
+
+    # Build a synthetic textured two-object crossing clip where front object A crosses over back object B
+    video = tmp_path / "crossing.avi"
+    w, h = 240, 180
+    rng = np.random.default_rng(77)
+    bg = np.full((h, w, 3), 115, dtype=np.uint8)
+    for _ in range(120):
+        px, py = int(rng.integers(5, w - 5)), int(rng.integers(5, h - 5))
+        cv2.circle(bg, (px, py), int(rng.integers(2, 6)), (95, 105, 100), -1)
+    # Distinct rich textured patches for target A (front, larger, lower bottom edge) and target B (back)
+    patch_a = np.zeros((44, 44, 3), dtype=np.uint8)
+    patch_a[:, :] = (30, 40, 220)
+    cv2.rectangle(patch_a, (6, 6), (38, 22), (40, 230, 240), -1)
+    cv2.circle(patch_a, (22, 32), 8, (240, 240, 240), -1)
+    patch_b = np.zeros((34, 34, 3), dtype=np.uint8)
+    patch_b[:, :] = (220, 60, 20)
+    cv2.rectangle(patch_b, (5, 5), (29, 17), (50, 225, 60), -1)
+    cv2.line(patch_b, (4, 28), (30, 20), (245, 245, 245), 3)
+
+    writer = cv2.VideoWriter(str(video), cv2.VideoWriter_fourcc(*"MJPG"), 20.0, (w, h))
+    frames = []
+    for n in range(24):
+        fr = bg.copy()
+        # Target B moves steadily right (back layer)
+        bx = 130 - 3 * n
+        by = 62
+        fr[by : by + 34, bx : bx + 34] = patch_b
+        # Target A moves right across B (front layer, drawn on top with lower bottom edge)
+        ax = 55 + 4 * n
+        ay = 64
+        fr[ay : ay + 44, ax : ax + 44] = patch_a
+        writer.write(fr)
+        frames.append(fr)
+    writer.release()
+
+    # 1) Direct unit check: freeze_update=True prevents recent_keys online mutation on _HexTrackV2
+    tr = NativeTracker([55, 64, 44, 44], verify_identity=True)
+    tr.observe(frames[0])
+    assert tr._v2 is not None
+    tr._v2.frames = 15
+    tr._v2.last_update = 1
+    keys_before = tr._v2.recent_keys.copy()
+    tr.observe(frames[1], occlusion_hint={"freeze_update": True, "front_boxes": [], "expected_xy": None})
+    assert np.array_equal(tr._v2.recent_keys, keys_before) and tr._v2.has_recent is False
+
+    # 2) _build_occlusion_hint builds deterministic camera-warped front_boxes + freeze_update
+    world = VideoWorld(w, h)
+    world.step(0, 0.0, [
+        {"label": "target", "box": [100, 64, 44, 44], "score": 0.95, "template_id": "T00001"},
+        {"label": "target", "box": [108, 62, 34, 34], "score": 0.72, "template_id": "T00002"},
+    ])
+    hint = session._build_occlusion_hint(
+        world,
+        "T00002",
+        1,
+        {"valid": True, "matrix": [1.0, 0.0, -4.0, 0.0, 1.0, 0.0]},
+    )
+    assert hint is not None and hint["freeze_update"] is True
+    assert len(hint["front_boxes"]) == 1 and abs(hint["front_boxes"][0][0] - 96.0) < 1e-4
+
+    # 3) Full multi-ROI analyze vs pause/resume must remain 100% bit-exact with mutual-occlusion guard!
+    rois = [[55, 64, 44, 44], [130, 62, 34, 34]]
+    whole = tmp_path / "whole.sqlite"
+    resumed = tmp_path / "resumed.sqlite"
+    assert session.analyze(video, whole, "native-verified", rois)["complete"]
+    assert session.analyze(video, resumed, "native-verified", rois, limit=11)["last_frame"] == 10
+    assert session.analyze(video, resumed, "native-verified", rois)["complete"]
+    assert _rows(whole) == _rows(resumed)
+
+
+def test_ego_stabilized_simulate_intercept_avoid_and_ttc_collision_risk_bare_stdlib(tmp_path):
+    import subprocess
+    import sys
+    from contextlib import closing
+
+    db = tmp_path / "sim_ttc.sqlite"
+    fps = 20.0
+    width, height = 360, 240
+    info = {
+        "schema": 1,
+        "sha256": "0" * 64,
+        "mode": "objects",
+        "roi": None,
+        "source": "sim.avi",
+        "fps": fps,
+        "width": width,
+        "height": height,
+        "advertised_frames": 20,
+    }
+    with closing(session.connect(db)) as con, con:
+        con.execute("INSERT INTO session VALUES(1,?,19,'{}',1)", (session.encode(info),))
+        for n in range(20):
+            t = n / fps
+            # Camera pans right (+4 px/frame -> image shifts dx = -4 px/frame)
+            cam = {
+                "valid": True,
+                "model": "similarity",
+                "dx": -4.0 if n > 0 else 0.0,
+                "dy": 0.0,
+                "scale": 1.0,
+                "rotation_rad": 0.0,
+                "inliers": 36,
+                "confidence": 0.95,
+                "matrix": [1.0, 0.0, -4.0 if n > 0 else 0.0, 0.0, 1.0, 0.0],
+            }
+            # In world coords:
+            # T00001 moves right +6 px/frame from x=100 -> at n=10: x_w=160; at n=15: x_w=190
+            # T00002 moves left -6 px/frame from x=280 -> at n=10: x_w=220; at n=15: x_w=190 (exact head-on collision at n=15!)
+            # T00003 is world-stationary at (180, 205), far away (clear)
+            x1 = 100.0 + 6.0 * n - 4.0 * n
+            x2 = 280.0 - 6.0 * n - 4.0 * n
+            x3 = 180.0 - 4.0 * n
+            objs = [
+                {"id": "T00001", "label": "car", "box": [x1 - 6, 114, 12, 12], "score": 0.95, "mode": "ego_kinematic", "next_xy": [x1 + 2, 120], "radius_px": 4.0, "verified": None},
+                {"id": "T00002", "label": "car", "box": [x2 - 6, 114, 12, 12], "score": 0.95, "mode": "ego_kinematic", "next_xy": [x2 - 10, 120], "radius_px": 4.0, "verified": None},
+                {"id": "T00003", "label": "post", "box": [x3 - 6, 199, 12, 12], "score": 0.95, "mode": "ego_hold", "next_xy": [x3 - 4, 205], "radius_px": 4.0, "verified": None},
+            ]
+            rec = {"n": n, "time": t, "objects": objs, "unseen": [], "latent": {}, "interactions": [], "camera": cam}
+            con.execute("INSERT INTO frames VALUES(?,?)", (n, session.encode(rec)))
+
+    # 1) Ego-stabilized simulate at frame 10 with horizon=6 detects exact head-on collision!
+    # At n=10: centers separated by 60 px, closing speed 12 px/frame, combined_radius=12 px -> contact at (60-12)/12 = 4.0 frames!
+    sim_seek = session.simulate(db, 10, "T00001", "T00002", "seek", horizon=6, ego_compensated=True)
+    assert sim_seek["ego_compensated"] is True and sim_seek["ego_frames_used"] == 10
+    cr = sim_seek["collision_risk"]
+    assert cr["risk"] == "collision" and cr["calibrated"] is False
+    assert abs(cr["ttc_frames"] - 4.0) < 0.15
+    assert abs(cr["closest_frame"] - 15.0) < 0.15
+    assert cr["min_distance_px"] < 0.25
+
+    # 2) Ego-stabilized physics baseline for world-stationary T00003 keeps zero phantom pan velocity!
+    sim_stat = session.simulate(db, 10, "T00003", "T00001", "seek", horizon=5, ego_compensated=True)
+    assert abs(sim_stat["physics_baseline_xy"][0] - (180.0 - 40.0)) < 0.25
+    assert sim_stat["collision_risk"]["risk"] == "clear"
+
+    # 3) Intercept steers toward target_predicted_xy; avoid steers laterally away from collision!
+    sim_int = session.simulate(db, 10, "T00003", "T00002", "intercept", horizon=5, ego_compensated=True)
+    assert math.dist(sim_int["alternative_xy"], sim_int["target_predicted_xy"]) < math.dist(
+        sim_int["physics_baseline_xy"], sim_int["target_predicted_xy"]
+    )
+    sim_avoid = session.simulate(db, 10, "T00001", "T00002", "avoid", horizon=5, ego_compensated=True)
+    assert math.dist(sim_avoid["alternative_xy"], sim_avoid["target_predicted_xy"]) > math.dist(
+        sim_avoid["physics_baseline_xy"], sim_avoid["target_predicted_xy"]
+    ) + 15.0
+
+    # 4) review_interactions ranks highest-risk collision pair first!
+    inter = session.review_interactions(db, 10, horizon=8, ego_compensated=True)
+    assert inter["frame"] == 10 and inter["ego_frames_used"] == 10 and len(inter["pairs"]) == 3
+    assert inter["pairs"][0]["pair"] == ["T00001", "T00002"] and inter["pairs"][0]["risk"] == "collision"
+    assert inter["pairs"][-1]["risk"] == "clear"
+
+    # 5) Bare stdlib CLI (`python -E -S`) runs both `interactions` and `simulate ... intercept` with zero third-party deps!
+    root = Path(__file__).resolve().parents[1]
+    run_inter = subprocess.run(
+        [sys.executable, "-E", "-S", "-X", "utf8", "-m", "lingshu.world_video", "interactions", str(db), "--frame", "10", "--horizon", "8"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    cli_inter = json.loads(run_inter.stdout)
+    assert cli_inter["pairs"][0]["risk"] == "collision"
+
+    run_sim = subprocess.run(
+        [sys.executable, "-E", "-S", "-X", "utf8", "-m", "lingshu.world_video", "simulate", str(db), "10", "T00001", "T00002", "avoid", "--horizon", "5"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        check=True,
+    )
+    cli_sim = json.loads(run_sim.stdout)
+    assert cli_sim["hypothesis"]["relation"] == "avoid" and cli_sim["collision_risk"]["risk"] == "collision"

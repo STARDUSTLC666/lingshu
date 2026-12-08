@@ -1080,7 +1080,7 @@ class Studio:
             (
                 ("主体", ids, ids[0]),
                 ("参照", ids, ids[1]),
-                ("假设", ["接近", "远离"], "接近"),
+                ("假设", ["接近", "远离", "拦截", "避让"], "接近"),
                 ("预测帧数", ["1", "3", "5", "10", "30"], "5"),
             )
         ):
@@ -1101,12 +1101,13 @@ class Studio:
         def calculate():
             try:
                 ids1, ids2, action, steps = (f.get() for f in fields)
+                rel_map = {"接近": "seek", "远离": "flee", "拦截": "intercept", "避让": "avoid"}
                 out = simulate(
                     self.db,
                     self.number,
                     ids1,
                     ids2,
-                    "seek" if action == "接近" else "flee",
+                    rel_map.get(action, "seek"),
                     int(steps),
                 )
                 check = out["baseline_check"]
@@ -1117,10 +1118,18 @@ class Studio:
                     comparison = f"第 {check['missing_frame']} 帧缺少主体观测"
                 else:
                     comparison = "目标帧尚未提交" if check["status"] == "pending" else "目标帧超出视频末尾"
+                cr = out.get("collision_risk") or {}
+                risk_line = ""
+                if cr:
+                    r_map = {"collision": "碰撞风险", "close_pass": "近距交会", "clear": "安全通过"}
+                    ttc = cr.get("ttc_frames")
+                    ttc_str = f" · TTC {ttc:.1f} 帧" if isinstance(ttc, (int, float)) else ""
+                    risk_line = f"\n交会评估  {r_map.get(cr.get('risk'), cr.get('risk'))}{ttc_str} (最近 {cr.get('min_distance_px', 0.0):.1f} px)"
                 result.set(
                     f"第 {out['target_frame']} 帧\n\n"
                     f"原模型  ({out['baseline_xy'][0]:.1f}, {out['baseline_xy'][1]:.1f}) px\n"
-                    f"加入假设  ({out['alternative_xy'][0]:.1f}, {out['alternative_xy'][1]:.1f}) px\n"
+                    f"加入假设  ({out['alternative_xy'][0]:.1f}, {out['alternative_xy'][1]:.1f}) px"
+                    f"{risk_line}\n"
                     f"假设未经验证\n\n{comparison}"
                 )
             except self.session_errors as exc:

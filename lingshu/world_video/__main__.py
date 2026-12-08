@@ -53,13 +53,19 @@ def main(argv=None):
     mem = sub.add_parser("sync-memory", help="将已提交视频核验残差与因果遮挡同步到时空记忆库")
     mem.add_argument("session", type=Path)
     mem.add_argument("memory", type=Path)
+    inter = sub.add_parser("interactions", help="基于相机补偿与物理定律计算多目标最近交会距离与碰撞时间(TTC)")
+    inter.add_argument("session", type=Path)
+    inter.add_argument("--frame", type=int, help="评估帧号（默认最新已提交帧）")
+    inter.add_argument("--horizon", type=int, default=10, help="前瞻预测帧数（默认 10）")
+    inter.add_argument("--no-ego", action="store_true", help="禁用相机自运动补偿")
     what = sub.add_parser("simulate", help="从已观测的两目标开始进行关系推演")
     what.add_argument("session", type=Path)
     what.add_argument("frame", type=int)
     what.add_argument("actor")
     what.add_argument("target")
-    what.add_argument("relation", choices=("seek", "flee"))
+    what.add_argument("relation", choices=("seek", "flee", "intercept", "avoid"))
     what.add_argument("--horizon", type=int, default=5)
+    what.add_argument("--no-ego", action="store_true", help="禁用相机自运动补偿")
     approach = sub.add_parser("approach", help="在标定平面模拟里向视觉目标走一步")
     approach.add_argument("--target", choices=("left", "right"), default="right")
     approach.add_argument("--target-motion", choices=("stationary", "patrol"), default="stationary",
@@ -126,6 +132,15 @@ def main(argv=None):
                 horizon=args.horizon,
                 pixels_per_meter=args.pixels_per_meter,
             )
+        elif args.command == "interactions":
+            from .session import review_interactions
+
+            result = review_interactions(
+                args.session,
+                args.frame,
+                horizon=args.horizon,
+                ego_compensated=not args.no_ego,
+            )
         elif args.command == "simulate":
             from .session import simulate
 
@@ -136,6 +151,7 @@ def main(argv=None):
                 args.target,
                 args.relation,
                 args.horizon,
+                ego_compensated=not args.no_ego,
             )
         else:
             export(args.session, args.destination)

@@ -1064,9 +1064,9 @@ class NativeTracker:
         for future in training:
             future.result()
 
-    def observe(self, frame, *, features=None):
+    def observe(self, frame, *, features=None, occlusion_hint=None):
         if self._v2 is not None:
-            result = self._v2.observe(frame, features=features)
+            result = self._v2.observe(frame, features=features, occlusion_hint=occlusion_hint)
             self.frames = self._v2.frames
             self.misses = self._v2.misses
             return result
@@ -1558,13 +1558,16 @@ class _HexTrackV2:
         clamped = float(min(1.0, max(0.0, score)))
         return [{"label": "target", "box": box, "score": clamped, "template_id": "T00001"}]
 
-    def observe(self, frame, *, features=None):
+    def observe(self, frame, *, features=None, occlusion_hint=None):
         import math
         import cv2
-        from .geometry import MIN_VERIFIED_TARGET_SIDE
+        from .geometry import MIN_VERIFIED_TARGET_SIDE, iou as _box_iou
 
         fh, fw = frame.shape[:2]
         _, bg = scene_features_fast(frame) if features is None else features
+        freeze_update = bool(occlusion_hint and occlusion_hint.get("freeze_update"))
+        front_boxes = (occlusion_hint.get("front_boxes") or ()) if occlusion_hint else ()
+        expected_xy = occlusion_hint.get("expected_xy") if occlusion_hint else None
         if self.anchor_keys is None:
             box = clip_box(self.roi, fw, fh)
             if min(box[2:]) < MIN_VERIFIED_TARGET_SIDE:
@@ -1658,6 +1661,40 @@ class _HexTrackV2:
                     conf, rc, pp, bcx, bcy, bw, bh = ver
                     ok = True
 
+        anchor_cx, anchor_cy, anchor_span = pcx, pcy, span
+        if not ok and self.misses > 0 and expected_xy is not None:
+            ex = float(np.clip(expected_xy[0], 0.0, fw - 1.0))
+            ey = float(np.clip(expected_xy[1], 0.0, fh - 1.0))
+            if math.hypot(ex - pcx, ey - pcy) >= 8.0:
+                lspan = 2.08 * sz * min(1.55, 1.0 + 0.10 * self.misses)
+                lcp, llb, lpp, lfeat, lmdet = self._search(frame, ex, ey, lspan, use_recent=False)
+                lrc, lcx, lcy, lbw, lbh = self._decode(
+                    lcp, llb, ex, ey, lspan, self.w, self.h, win_w=0.12, pen_k=0.14, apply_sb=True
+                )
+                if (0.55 * lrc + 0.45 * lpp) >= 0.34 and lrc >= 0.24:
+                    ver = self._verify_anchor(frame, lcx, lcy, lbw, lbh, strict=True)
+                    if ver is not None:
+                        conf, rc, pp, bcx, bcy, bw, bh = ver
+                        feat, mdet = lfeat, lmdet
+                        anchor_cx, anchor_cy, anchor_span = ex, ey, lspan
+                        ok = True
+
+        max_occ_iou = 0.0
+        if ok and front_boxes:
+            cand_box = [bcx - 0.5 * bw, bcy - 0.5 * bh, bw, bh]
+            max_occ_iou = max(_box_iou(cand_box, fb) for fb in front_boxes)
+            if max_occ_iou >= 0.38:
+                # Mutual-occlusion anti-hijack guard: require strong original anchor identity
+                # when a back target lands heavily on top of its front occluder.
+                acp, alb, app = self._run_head(feat, mdet, use_recent=False)
+                arc, _, _, _, _ = self._decode(
+                    acp, alb, anchor_cx, anchor_cy, anchor_span, self.w, self.h, win_w=0.15, pen_k=0.16, apply_sb=True
+                )
+                if max_occ_iou >= 0.50 and ((0.55 * arc + 0.45 * app) < 0.56 or app < 0.52 or arc < 0.40):
+                    ok = False
+                    self.recent_keys = self.anchor_keys.copy()
+                    self.has_recent = False
+
         if ok:
             bcx, bcy, bw, bh = self._clip_cand(bcx, bcy, bw, bh, fw, fh)
             step_sz = 0.28 * min(1.0, rc / 0.55)
@@ -1689,7 +1726,9 @@ class _HexTrackV2:
 
             area_r = (self.w * self.h) / max(16.0, self.init_w * self.init_h)
             if (
-                rc >= 0.56
+                not freeze_update
+                and max_occ_iou < 0.18
+                and rc >= 0.56
                 and pp >= 0.84
                 and (self.frames - self.last_update) >= 10
                 and 0.25 <= area_r <= 3.5

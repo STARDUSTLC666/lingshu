@@ -62,12 +62,128 @@ def _error_radius(residuals, box, radius_scale=1.0):
     return max(2.0, ordered[lower] + (rank - lower) * span)
 
 
-def _association_cost(box, loc, prior_box, expected, limit):
+def _appearance_distance(sig_a, sig_b):
+    """Cosine distance in [0.0, 1.0] between two appearance signatures, or None if unavailable."""
+    if (
+        not isinstance(sig_a, (list, tuple))
+        or not isinstance(sig_b, (list, tuple))
+        or len(sig_a) != len(sig_b)
+        or not sig_a
+    ):
+        return None
+    dot = na = nb = 0.0
+    for a, b in zip(sig_a, sig_b):
+        fa, fb = float(a), float(b)
+        dot += fa * fb
+        na += fa * fa
+        nb += fb * fb
+    denom = math.sqrt(na * nb)
+    if denom < 1e-9 or not math.isfinite(denom):
+        return None
+    sim = max(0.0, min(1.0, dot / denom))
+    return 1.0 - sim
+
+
+def _blend_appearance(prev_sig, cur_sig, *, retain=0.82):
+    if not isinstance(cur_sig, (list, tuple)) or not cur_sig:
+        return prev_sig
+    if not isinstance(prev_sig, (list, tuple)) or len(prev_sig) != len(cur_sig):
+        return [round(float(v), 4) for v in cur_sig]
+    inc = 1.0 - retain
+    blended = [cred_blend(float(a), inc * float(b), retain) for a, b in zip(prev_sig, cur_sig)]
+    norm = math.sqrt(sum(v * v for v in blended))
+    if norm < 1e-9 or not math.isfinite(norm):
+        return [round(float(v), 4) for v in cur_sig]
+    return [round(v / norm, 4) for v in blended]
+
+
+def _min_cost_assign(edges, *, max_cost=2.60):
+    """Deterministic globally optimal min-cost partial bipartite matching (Hungarian)."""
+    if not edges:
+        return {}
+    tracks = sorted({ti for _, ti, _ in edges})
+    dets = sorted({j for _, _, j in edges})
+    t_idx = {ti: i for i, ti in enumerate(tracks)}
+    d_idx = {j: k for k, j in enumerate(dets)}
+    valid = {}
+    for cost, ti, j in edges:
+        if math.isfinite(cost) and cost < max_cost:
+            key = (t_idx[ti], d_idx[j])
+            if key not in valid or cost < valid[key]:
+                valid[key] = float(cost)
+    if not valid:
+        return {}
+    nt, nd = len(tracks), len(dets)
+    ncols = nd + nt
+    u = [0.0] * (nt + 1)
+    v = [0.0] * (ncols + 1)
+    p = [0] * (ncols + 1)
+    way = [0] * (ncols + 1)
+    inf = 1e18
+    for i in range(1, nt + 1):
+        p[0] = i
+        j0 = 0
+        minv = [inf] * (ncols + 1)
+        used = [False] * (ncols + 1)
+        while True:
+            used[j0] = True
+            i0 = p[j0]
+            delta = inf
+            j1 = 0
+            row_i = i0 - 1
+            for j in range(1, ncols + 1):
+                if not used[j]:
+                    col_j = j - 1
+                    if col_j < nd:
+                        c = valid.get((row_i, col_j), max_cost + 1.0)
+                    elif col_j == nd + row_i:
+                        c = max_cost
+                    else:
+                        c = max_cost + 1.0
+                    cur = c - u[i0] - v[j]
+                    if cur < minv[j] - 1e-12:
+                        minv[j] = cur
+                        way[j] = j0
+                    if minv[j] < delta - 1e-12:
+                        delta = minv[j]
+                        j1 = j
+            for j in range(ncols + 1):
+                if used[j]:
+                    u[p[j]] += delta
+                    v[j] -= delta
+                else:
+                    minv[j] -= delta
+            j0 = j1
+            if p[j0] == 0:
+                break
+        while True:
+            j1 = way[j0]
+            p[j0] = p[j1]
+            j0 = j1
+            if j0 == 0:
+                break
+    assigned = {}
+    for j in range(1, nd + 1):
+        if p[j] > 0:
+            row_i = p[j] - 1
+            col_j = j - 1
+            if (row_i, col_j) in valid:
+                assigned[dets[col_j]] = tracks[row_i]
+    return assigned
+
+
+def _association_cost(box, loc, prior_box, expected, limit, *, app_dist=None, gap=1):
     overlap = iou(box, prior_box)
     distance = math.dist(loc, expected)
-    if overlap > 0.04 or distance < limit:
+    eff_limit = limit * (1.30 if (gap >= 2 and app_dist is not None and app_dist < 0.20) else 1.0)
+    if overlap > 0.04 or distance < eff_limit:
+        if app_dist is not None and app_dist > 0.72 and overlap < 0.35:
+            return math.inf
         iou_distance = 1.0 - overlap
-        return distance / limit + 0.65 * iou_distance
+        base = distance / eff_limit + 0.65 * iou_distance
+        if app_dist is not None:
+            base += 1.25 * app_dist
+        return base
     return math.inf
 
 
@@ -251,7 +367,9 @@ class VideoWorld:
         candidates = {}
         for j, d in enumerate(detections):
             if not d.get("template_id"):
-                candidates.setdefault(d["label"], []).append((j, d["box"], center(d["box"])))
+                candidates.setdefault(d["label"], []).append(
+                    (j, d["box"], center(d["box"]), d.get("appearance"))
+                )
         for ti, t in self.tracks.items():
             if ti in fixed or t["label"] not in candidates:
                 continue
@@ -264,22 +382,22 @@ class VideoWorld:
             x, y, w, h = t["box"]
             projected = [x + dx, y + dy, w, h]
             limit = max(18.0, max(w, h) * (1.25 + 0.12 * gap))
-            for j, box, loc in candidates[t["label"]]:
-                cost = _association_cost(box, loc, projected, expected, limit)
+            track_app = t.get("appearance")
+            for j, box, loc, det_app in candidates[t["label"]]:
+                app_dist = _appearance_distance(track_app, det_app)
+                cost = _association_cost(box, loc, projected, expected, limit, app_dist=app_dist, gap=gap)
                 if gap > 1:
                     # Allow a target that stopped in scene coordinates while out of sight.
                     base_stopped = t.get("stopped_xy") or last[1:3]
                     stopped_ref = _apply_camera(base_stopped, camera_motion)
                     sdx, sdy = stopped_ref[0] - last[1], stopped_ref[1] - last[2]
-                    stopped = _association_cost(box, loc, [x + sdx, y + sdy, w, h], stopped_ref, limit)
+                    stopped = _association_cost(
+                        box, loc, [x + sdx, y + sdy, w, h], stopped_ref, limit, app_dist=app_dist, gap=gap
+                    )
                     cost = min(cost, stopped + 0.65)
                 if math.isfinite(cost):
                     edges.append((cost, ti, j))
-        used, assigned = set(), {}
-        for _, ti, j in sorted(edges):
-            if ti not in used and j not in assigned:
-                assigned[j] = ti
-                used.add(ti)
+        assigned = _min_cost_assign(edges)
         obs = []
         for j, d in enumerate(detections):
             eid = d.get("template_id") or assigned.get(j)
@@ -436,9 +554,24 @@ class VideoWorld:
         native = self.project(number, readings)
         radius_scale = self.priors.get("radius_scale", 1.0) if self.priors else 1.0
         prior_mode = self._prior_preferred_mode()
+        # Strip internal appearance signatures before committing observations to SQLite records,
+        # and only update a track's stored signature when the box is unoccluded by sibling detections.
+        incoming_apps = {obs["id"]: obs.pop("appearance", None) for obs in readings}
+        crowded = set()
+        for i in range(len(readings)):
+            for j in range(i + 1, len(readings)):
+                if iou(readings[i]["box"], readings[j]["box"]) > 0.15:
+                    crowded.add(readings[i]["id"])
+                    crowded.add(readings[j]["id"])
         for obs in readings:
             eid = obs["id"]
             t = self.tracks[eid]
+            app_sig = incoming_apps.get(eid)
+            if app_sig is not None:
+                if "appearance" not in t:
+                    t["appearance"] = _blend_appearance(None, app_sig)
+                elif eid not in crowded:
+                    t["appearance"] = _blend_appearance(t["appearance"], app_sig, retain=0.82)
             loc = center(obs["box"])
             prior = t.get("proposals", {})
             contiguous = bool(t["path"] and t["path"][-1][0] == number - 1)
@@ -635,6 +768,27 @@ class VideoWorld:
             else:
                 missing.append(eid)
         interactions = self._pair_interactions(number, readings, missing)
+        for t in self.tracks.values():
+            t.pop("front_occluders", None)
+            t.pop("overlap_siblings", None)
+        for inter in interactions:
+            pair = inter.get("pair")
+            if inter.get("relation") == "overlapping" and inter.get("overlap_iou", 0.0) >= 0.15 and pair:
+                for a_id, b_id in ((pair[0], pair[1]), (pair[1], pair[0])):
+                    if a_id in self.tracks:
+                        sibs = self.tracks[a_id].setdefault("overlap_siblings", [])
+                        if b_id not in sibs:
+                            sibs.append(b_id)
+            front_id, back_id = inter.get("front_id"), inter.get("back_id")
+            if front_id and back_id and back_id in self.tracks:
+                fronts = self.tracks[back_id].setdefault("front_occluders", [])
+                if front_id not in fronts:
+                    fronts.append(front_id)
+        for t in self.tracks.values():
+            if "front_occluders" in t:
+                t["front_occluders"].sort()
+            if "overlap_siblings" in t:
+                t["overlap_siblings"].sort()
         for eid in missing:
             t = self.tracks[eid]
             gap = number - t["path"][-1][0]

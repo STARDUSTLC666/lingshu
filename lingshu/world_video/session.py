@@ -258,30 +258,13 @@ def _apply_affine_2x3(mat, pt):
     return (mat[0] * x + mat[1] * y + mat[2], mat[3] * x + mat[4] * y + mat[5])
 
 
-def _fit_track_physics(segment, height, fps, *, horizon=5, pixels_per_meter=None):
-    """Fit lingshu.world.physics motion laws to a contiguous track segment (fail-closed)."""
-    n_pts = len(segment)
-    first_n, last_n = segment[0][0], segment[-1][0]
-    if n_pts < 4:
-        return {
-            "kind": "insufficient_samples",
-            "reason": f"连续观测仅 {n_pts} 帧（至少需要 4 帧才做物理定律拟合）",
-            "segment_frames": [first_n, last_n],
-            "n_samples": n_pts,
-            "calibrated": pixels_per_meter is not None,
-            "units": "meters" if pixels_per_meter is not None else "pixels",
-            "residual_rms": None,
-            "residuals": {},
-            "parameters": {},
-            "ballistic_like": False,
-            "predicted_world_xy": None,
-        }
-
+def _select_physics_model(segment, height, fps, *, pixels_per_meter=None):
+    """Select the best lingshu.world.physics model for a contiguous segment (len >= 4)."""
     scale_inv = (1.0 / float(pixels_per_meter)) if pixels_per_meter is not None else 1.0
     dt_fallback = 1.0 / max(1.0, float(fps))
     samples_y_up = []
     prev_t = None
-    for idx, (fn, pts, wx, wy) in enumerate(segment):
+    for fn, pts, wx, wy in segment:
         t = float(pts) if isinstance(pts, (int, float)) and math.isfinite(float(pts)) else fn * dt_fallback
         if prev_t is not None and t <= prev_t:
             t = prev_t + dt_fallback
@@ -292,7 +275,9 @@ def _fit_track_physics(segment, height, fps, *, horizon=5, pixels_per_meter=None
     abs_tol = 1e-9
     calibrated = pixels_per_meter is not None
     if calibrated:
-        cls = world_physics.classify(samples_y_up, gravity=world_physics.DEFAULT_G, up=1, rel_gain=rel_gain, abs_tol=abs_tol)
+        cls = world_physics.classify(
+            samples_y_up, gravity=world_physics.DEFAULT_G, up=1, rel_gain=rel_gain, abs_tol=abs_tol
+        )
         best_kind = cls["kind"]
         best_model = cls["model"]
         reason = cls["reason"]
@@ -338,6 +323,39 @@ def _fit_track_physics(segment, height, fps, *, horizon=5, pixels_per_meter=None
             reason = f"平面圆周运动拟合 rms={circ_r:.4g} 显著优于直线/抛物模型（>={rel_gain}x）"
     except world_physics.PhysicsError:
         pass
+    return best_kind, best_model, best_r, reason, residuals, samples_y_up, dt_fallback, scale_inv, calibrated
+
+
+def _fit_track_physics(segment, height, fps, *, horizon=5, pixels_per_meter=None):
+    """Fit lingshu.world.physics motion laws to a contiguous track segment (fail-closed)."""
+    n_pts = len(segment)
+    first_n, last_n = segment[0][0], segment[-1][0]
+    if n_pts < 4:
+        return {
+            "kind": "insufficient_samples",
+            "reason": f"连续观测仅 {n_pts} 帧（至少需要 4 帧才做物理定律拟合）",
+            "segment_frames": [first_n, last_n],
+            "n_samples": n_pts,
+            "calibrated": pixels_per_meter is not None,
+            "units": "meters" if pixels_per_meter is not None else "pixels",
+            "residual_rms": None,
+            "residuals": {},
+            "parameters": {},
+            "ballistic_like": False,
+            "predicted_world_xy": None,
+        }
+
+    (
+        best_kind,
+        best_model,
+        best_r,
+        reason,
+        residuals,
+        samples_y_up,
+        dt_fallback,
+        scale_inv,
+        calibrated,
+    ) = _select_physics_model(segment, height, fps, pixels_per_meter=pixels_per_meter)
 
     ballistic_like = best_kind == "projectile"
     if not calibrated and best_kind == "accelerated":
@@ -379,6 +397,167 @@ def _fit_track_physics(segment, height, fps, *, horizon=5, pixels_per_meter=None
         "parameters": params,
         "ballistic_like": ballistic_like,
         "predicted_world_xy": pred_world_xy,
+    }
+
+
+def _rollout_segment(segment, height, fps, horizon):
+    """Roll out a contiguous stabilized track segment for steps 1..horizon."""
+    if not segment:
+        return "hold_fallback", []
+    last_x, last_y = float(segment[-1][2]), float(segment[-1][3])
+    if len(segment) >= 4:
+        best_kind, best_model, _, _, _, samples_y_up, dt_fallback, scale_inv, _ = _select_physics_model(
+            segment, height, fps
+        )
+        t_last = samples_y_up[-1][0]
+        pts = []
+        for k in range(1, horizon + 1):
+            try:
+                pos_f, _ = world_physics.predict_at(best_model, t_last + float(k) * dt_fallback)
+                pts.append((float(pos_f[0]) / scale_inv, height - float(pos_f[1]) / scale_inv))
+            except world_physics.PhysicsError:
+                pts.append(pts[-1] if pts else (last_x, last_y))
+        return best_kind, pts
+    if len(segment) >= 2:
+        df = max(1, segment[-1][0] - segment[-2][0])
+        vx = (float(segment[-1][2]) - float(segment[-2][2])) / df
+        vy = (float(segment[-1][3]) - float(segment[-2][3])) / df
+        return "linear_fallback", [(last_x + vx * k, last_y + vy * k) for k in range(1, horizon + 1)]
+    return "hold_fallback", [(last_x, last_y) for _ in range(horizon)]
+
+
+def _stabilized_epoch_window(con, start, number, *, ego_compensated=True):
+    """Load frames [start..number] and express the active camera epoch in frame `number`'s coordinates."""
+    identity = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    world_from_frame = identity
+    ego_active = False
+    cam_epoch = 0
+    raw_rows = []
+    for n, line in con.execute(
+        "SELECT n, record FROM frames WHERE n BETWEEN ? AND ? ORDER BY n",
+        (start, number),
+    ):
+        row = json.loads(line)
+        cam = row.get("camera") if ego_compensated else None
+        used_ego = False
+        if ego_compensated and n > start:
+            if (
+                isinstance(cam, dict)
+                and cam.get("valid")
+                and isinstance(cam.get("matrix"), list)
+                and len(cam["matrix"]) == 6
+            ):
+                inv = _invert_affine_2x3(cam["matrix"])
+                if inv is not None:
+                    world_from_frame = _compose_affine_2x3(world_from_frame, inv)
+                    ego_active = True
+                    used_ego = True
+                elif ego_active:
+                    world_from_frame = identity
+                    ego_active = False
+                    cam_epoch += 1
+            elif isinstance(cam, dict) and ego_active:
+                world_from_frame = identity
+                ego_active = False
+                cam_epoch += 1
+        raw_rows.append((n, row, list(world_from_frame), cam_epoch, used_ego))
+
+    if not raw_rows or raw_rows[-1][0] != number:
+        raise ValueError("起始帧缺少已提交的记录")
+
+    target_epoch = raw_rows[-1][3]
+    frame_n_from_world = _invert_affine_2x3(raw_rows[-1][2]) or identity
+    ego_frames_used = 0
+    stabilized_frames = []
+    segments_by_track = {}
+    obs_at_number = {}
+
+    for n, row, wf_n, ep, used_ego in raw_rows:
+        if ep != target_epoch:
+            continue
+        if used_ego:
+            ego_frames_used += 1
+        mat = identity if n == number else _compose_affine_2x3(frame_n_from_world, wf_n)
+        pts = row.get("time")
+        stab_objs = []
+        for obj in row.get("objects", []):
+            box = obj["box"]
+            cx, cy = center(box)
+            if mat == identity:
+                sx, sy = cx, cy
+                sbox = box
+            else:
+                sx, sy = _apply_affine_2x3(mat, (cx, cy))
+                sbox = [sx - 0.5 * box[2], sy - 0.5 * box[3], box[2], box[3]]
+            stab_obj = dict(obj, box=sbox)
+            stab_objs.append(stab_obj)
+            if n == number:
+                obs_at_number[obj["id"]] = obj
+            segs = segments_by_track.setdefault(obj["id"], [])
+            if not segs or segs[-1][-1][0] != n - 1:
+                segs.append([(n, pts, sx, sy)])
+            else:
+                segs[-1].append((n, pts, sx, sy))
+        stabilized_frames.append((n, pts, stab_objs))
+
+    active_segments = {}
+    for eid, segs in segments_by_track.items():
+        if segs and segs[-1][-1][0] == number:
+            active_segments[eid] = segs[-1]
+    return stabilized_frames, active_segments, obs_at_number, ego_frames_used
+
+
+def _pair_collision_risk(id_a, pos_a, box_a, pts_a, kind_a, id_b, pos_b, box_b, pts_b, kind_b, *, frame, fps):
+    """Compute continuous sub-frame CPA and Time-to-Contact (TTC) between two rolled-out tracks."""
+    combined_radius = 0.25 * (float(box_a[2]) + float(box_a[3]) + float(box_b[2]) + float(box_b[3]))
+    d0 = math.dist(pos_a, pos_b)
+    min_dist = d0
+    closest_step = 0.0
+    ttc_frames = 0.0 if d0 <= combined_radius else None
+    pa_prev, pb_prev = (float(pos_a[0]), float(pos_a[1])), (float(pos_b[0]), float(pos_b[1]))
+    for k, (pa_cur, pb_cur) in enumerate(zip(pts_a, pts_b), start=1):
+        ux, uy = pa_prev[0] - pb_prev[0], pa_prev[1] - pb_prev[1]
+        dvx = (pa_cur[0] - pa_prev[0]) - (pb_cur[0] - pb_prev[0])
+        dvy = (pa_cur[1] - pa_prev[1]) - (pb_cur[1] - pb_prev[1])
+        dv2 = dvx * dvx + dvy * dvy
+        tau = max(0.0, min(1.0, -(ux * dvx + uy * dvy) / dv2)) if dv2 > 1e-12 else 0.0
+        d_cpa = math.hypot(ux + tau * dvx, uy + tau * dvy)
+        step_cpa = float(k - 1) + tau
+        if d_cpa < min_dist:
+            min_dist = d_cpa
+            closest_step = step_cpa
+        if ttc_frames is None and d_cpa <= combined_radius:
+            # Find earliest entry into combined_radius along tau in [0, 1] via quadratic root.
+            c0 = ux * ux + uy * uy - combined_radius * combined_radius
+            if c0 <= 0.0:
+                ttc_frames = float(k - 1)
+            elif dv2 > 1e-12:
+                b = ux * dvx + uy * dvy
+                disc = max(0.0, b * b - dv2 * c0)
+                t_hit = max(0.0, min(1.0, (-b - math.sqrt(disc)) / dv2))
+                ttc_frames = float(k - 1) + t_hit
+            else:
+                ttc_frames = step_cpa
+        pa_prev, pb_prev = pa_cur, pb_cur
+    if ttc_frames is not None:
+        risk = "collision"
+    elif min_dist <= 1.8 * combined_radius:
+        risk = "close_pass"
+    else:
+        risk = "clear"
+    fps_val = max(1.0, float(fps))
+    return {
+        "pair": [id_a, id_b],
+        "source_law": kind_a,
+        "target_law": kind_b,
+        "initial_distance_px": round(d0, 3),
+        "min_distance_px": round(min_dist, 3),
+        "combined_radius_px": round(combined_radius, 3),
+        "closest_frame": round(float(frame) + closest_step, 3),
+        "ttc_frames": round(ttc_frames, 3) if ttc_frames is not None else None,
+        "ttc_seconds": round(ttc_frames / fps_val, 4) if ttc_frames is not None else None,
+        "risk": risk,
+        "calibrated": False,
     }
 
 
@@ -563,9 +742,63 @@ def _future_observation(con, number, end, source_id, info):
     return {"status": "unobserved", "missing_frame": expected}
 
 
-def simulate(db, number, source_id, target_id, relation, horizon=5):
-    if source_id == target_id or relation not in ("seek", "flee"):
+def review_interactions(db, number=None, *, horizon=10, ego_compensated=True):
+    """Evaluate ego-stabilized physics rollouts, CPA, and TTC collision risk across all visible pairs."""
+    if type(horizon) is not int or not 1 <= horizon <= 60:
+        raise ValueError("前瞻预测步数 horizon 必须在 1..60 之间")
+    with closing(connect(db, True)) as con:
+        con.execute("BEGIN")
+        info = _session_info(con)
+        last = info["last_frame"]
+        frame = last if number is None else number
+        if type(frame) is not int or frame < 0 or frame > last:
+            raise ValueError("交互预测帧号必须是已提交的视频帧")
+        model = VideoWorld(info["width"], info["height"])
+        start = frame - frame % model.EPOCH
+        _, active_segments, obs_at_frame, ego_frames_used = _stabilized_epoch_window(
+            con, start, frame, ego_compensated=ego_compensated
+        )
+    height = float(info.get("height", 1.0))
+    fps = float(info.get("fps", 25.0))
+    rollouts = {}
+    for eid in sorted(obs_at_frame):
+        seg = active_segments.get(eid) or [(frame, None, *center(obs_at_frame[eid]["box"]))]
+        kind, pts = _rollout_segment(seg, height, fps, horizon)
+        rollouts[eid] = (kind, pts, center(obs_at_frame[eid]["box"]), obs_at_frame[eid]["box"])
+
+    ids = sorted(rollouts)
+    pairs = []
+    for i in range(len(ids)):
+        ea = ids[i]
+        ka, pa_pts, pos_a, box_a = rollouts[ea]
+        for j in range(i + 1, len(ids)):
+            eb = ids[j]
+            kb, pb_pts, pos_b, box_b = rollouts[eb]
+            pairs.append(
+                _pair_collision_risk(
+                    ea, pos_a, box_a, pa_pts, ka,
+                    eb, pos_b, box_b, pb_pts, kb,
+                    frame=frame, fps=fps,
+                )
+            )
+    rank = {"collision": 0, "close_pass": 1, "clear": 2}
+    pairs.sort(key=lambda item: (rank[item["risk"]], item["min_distance_px"], item["pair"]))
+    return {
+        "frame": frame,
+        "horizon": horizon,
+        "target_frame": frame + horizon,
+        "ego_compensated": bool(ego_compensated),
+        "ego_frames_used": ego_frames_used,
+        "calibrated": False,
+        "pairs": pairs,
+    }
+
+
+def simulate(db, number, source_id, target_id, relation, horizon=5, *, ego_compensated=True):
+    if source_id == target_id or relation not in ("seek", "flee", "intercept", "avoid"):
         raise ValueError("请选择两个不同的目标和一种关系")
+    if type(horizon) is not int or not 1 <= horizon <= 60:
+        raise ValueError("推演预测步数 horizon 必须在 1..60 之间")
     with closing(connect(db, True)) as con:
         con.execute("BEGIN")
         info = _session_info(con)
@@ -573,26 +806,85 @@ def simulate(db, number, source_id, target_id, relation, horizon=5):
             raise ValueError("推演起点必须是已提交的视频帧")
         model = VideoWorld(info["width"], info["height"])
         start = number - number % model.EPOCH
-        last_projected = None
-        for last_projected, line in con.execute(
-            "SELECT n,record FROM frames WHERE n BETWEEN ? AND ? ORDER BY n",
-            (start, number),
-        ):
-            obs = json.loads(line)["objects"]
-            model.project(last_projected, obs)
-        if last_projected != number:
-            raise ValueError("起始帧缺少已提交的记录")
-        if not {source_id, target_id} <= {r["id"] for r in obs}:
+        stabilized_frames, active_segments, obs_at_number, ego_frames_used = _stabilized_epoch_window(
+            con, start, number, ego_compensated=ego_compensated
+        )
+        if not {source_id, target_id} <= set(obs_at_number):
             raise ValueError("两个目标须在起始帧都有观测")
+        for fn, _, stab_obs in stabilized_frames:
+            model.project(fn, stab_obs)
+        graph_rel = relation if relation in ("seek", "flee") else "seek"
         hypothesis = {"source": source_id, "relation": relation, "target": target_id}
-        response = model.graph.counterfactual(horizon=horizon, relations=[hypothesis])
+        response = model.graph.counterfactual(
+            horizon=horizon,
+            relations=[{"source": source_id, "relation": graph_rel, "target": target_id}],
+        )
         check = _future_observation(con, number, number + horizon, source_id, info)
+
+    width, height = float(info["width"]), float(info["height"])
+    fps = float(info.get("fps", 25.0))
+    src_box, tgt_box = obs_at_number[source_id]["box"], obs_at_number[target_id]["box"]
+    src_pos, tgt_pos = center(src_box), center(tgt_box)
+    src_seg = active_segments.get(source_id) or [(number, None, *src_pos)]
+    tgt_seg = active_segments.get(target_id) or [(number, None, *tgt_pos)]
+    src_law, src_pts = _rollout_segment(src_seg, height, fps, horizon)
+    tgt_law, tgt_pts = _rollout_segment(tgt_seg, height, fps, horizon)
+    collision_risk = _pair_collision_risk(
+        source_id, src_pos, src_box, src_pts, src_law,
+        target_id, tgt_pos, tgt_box, tgt_pts, tgt_law,
+        frame=number, fps=fps,
+    )
 
     def xy(result):
         p = result["predictions"][source_id]["predicted"]
         return [round((p[0] - 1) / model.units, 3), round((p[2] - 1) / model.units, 3)]
 
+    def clamp_xy(pt):
+        return [
+            round(max(0.0, min(width - 1.0, float(pt[0]))), 3),
+            round(max(0.0, min(height - 1.0, float(pt[1]))), 3),
+        ]
+
     baseline = xy(response["baseline"])
+    physics_baseline = clamp_xy(src_pts[-1])
+    target_predicted = clamp_xy(tgt_pts[-1])
+    if relation in ("seek", "flee"):
+        alternative = xy(response["alternative"])
+    elif relation == "intercept":
+        # Lead-pursuit: steer from current source position toward target's physics-predicted future position.
+        step_speeds = [
+            math.hypot(b[2] - a[2], b[3] - a[3]) / max(1, b[0] - a[0])
+            for a, b in zip(src_seg, src_seg[1:])
+        ]
+        max_speed = max(max(step_speeds, default=0.0) * 1.25, 4.0)
+        dx, dy = tgt_pts[-1][0] - src_pos[0], tgt_pts[-1][1] - src_pos[1]
+        dist = math.hypot(dx, dy)
+        reach = min(dist, max_speed * float(horizon))
+        if dist > 1e-6:
+            alternative = clamp_xy((src_pos[0] + dx * reach / dist, src_pos[1] + dy * reach / dist))
+        else:
+            alternative = clamp_xy(src_pos)
+    else:
+        # Lateral collision-avoidance maneuver steering away from closest point of approach.
+        cpa_idx = max(0, min(horizon - 1, int(round(collision_risk["closest_frame"] - number)) - 1))
+        ax, ay = src_pts[cpa_idx]
+        bx, by = tgt_pts[cpa_idx]
+        rx, ry = ax - bx, ay - by
+        rdist = math.hypot(rx, ry)
+        if rdist < 1e-3:
+            # Head-on exact coincidence: evade perpendicular to relative motion vector.
+            rvx = (src_pts[-1][0] - src_pos[0]) - (tgt_pts[-1][0] - tgt_pos[0])
+            rvy = (src_pts[-1][1] - src_pos[1]) - (tgt_pts[-1][1] - tgt_pos[1])
+            rmag = math.hypot(rvx, rvy)
+            if rmag > 1e-6:
+                ux, uy = -rvy / rmag, rvx / rmag
+            else:
+                ux, uy = 0.0, -1.0
+        else:
+            ux, uy = rx / rdist, ry / rdist
+        evade = max(24.0, 1.5 * collision_risk["combined_radius_px"])
+        alternative = clamp_xy((src_pts[-1][0] + ux * evade, src_pts[-1][1] + uy * evade))
+
     if check["status"] == "observed":
         check["error_px"] = math.dist(baseline, check["observed_xy"])
     return {
@@ -601,7 +893,12 @@ def simulate(db, number, source_id, target_id, relation, horizon=5):
         "hypothesis": hypothesis,
         "baseline_xy": baseline,
         "baseline_check": check,
-        "alternative_xy": xy(response["alternative"]),
+        "alternative_xy": alternative,
+        "ego_compensated": bool(ego_compensated),
+        "ego_frames_used": ego_frames_used,
+        "physics_baseline_xy": physics_baseline,
+        "target_predicted_xy": target_predicted,
+        "collision_risk": collision_risk,
         "verification": "unverified",
         "committed": False,
     }
@@ -969,6 +1266,49 @@ def sync_memory(db, memory, *, source="world_video"):
             engine.close()
 
 
+def _build_occlusion_hint(world, tid, n, cam_motion):
+    """Build deterministic multi-target sibling-occlusion hints from committed prior tracks."""
+    t = world.tracks.get(tid)
+    if not t:
+        return None
+    front_ids = list(t.get("front_occluders") or ())
+    occ_by = t.get("occluded_by")
+    if occ_by and occ_by not in front_ids:
+        front_ids.append(occ_by)
+    overlap_ids = list(t.get("overlap_siblings") or ())
+    cam_valid = (
+        isinstance(cam_motion, dict)
+        and bool(cam_motion.get("valid"))
+        and isinstance(cam_motion.get("matrix"), list)
+        and len(cam_motion["matrix"]) == 6
+    )
+    mat = cam_motion["matrix"] if cam_valid else None
+    front_boxes = []
+    for oid in front_ids:
+        ot = world.tracks.get(oid)
+        if not ot or "box" not in ot:
+            continue
+        bx, by, bw, bh = ot["box"]
+        if mat is not None:
+            nx, ny = _apply_affine_2x3(mat, (bx + 0.5 * bw, by + 0.5 * bh))
+            front_boxes.append([nx - 0.5 * bw, ny - 0.5 * bh, bw, bh])
+        else:
+            front_boxes.append([bx, by, bw, bh])
+    freeze_update = bool(front_ids or overlap_ids)
+    expected_xy = None
+    path = t.get("path") or ()
+    if path and path[-1][0] < n - 1 and t.get("latent_xy") is not None:
+        lx, ly = t["latent_xy"]
+        expected_xy = list(_apply_affine_2x3(mat, (lx, ly))) if mat is not None else [lx, ly]
+    if not freeze_update and not front_boxes and expected_xy is None:
+        return None
+    return {
+        "freeze_update": freeze_update,
+        "front_boxes": front_boxes,
+        "expected_xy": expected_xy,
+    }
+
+
 def analyze(source, db, mode="objects", roi=None, stop=None, progress=None, limit=None, *, priors=None, memory=None):
     with writer_lock(db):
         return _analyze(source, db, mode, roi, stop, progress, limit, priors=priors, memory=memory)
@@ -976,7 +1316,13 @@ def analyze(source, db, mode="objects", roi=None, stop=None, progress=None, limi
 
 def _analyze(source, db, mode, roi, stop, progress, limit, *, priors=None, memory=None):
     import cv2
-    from .perception import CameraMotionEstimator, ObjectDetector, RegionTracker, shape_observations
+    from .perception import (
+        CameraMotionEstimator,
+        ObjectDetector,
+        RegionTracker,
+        box_appearance_signature,
+        shape_observations,
+    )
 
     source, db = Path(source).resolve(), Path(db).resolve()
     if mode not in ("objects", "shapes", *REGION_MODES) or source == db:
@@ -1207,20 +1553,31 @@ def _analyze(source, db, mode, roi, stop, progress, limit, *, priors=None, memor
             if native:
                 if targets is not None:
                     shared_features = features if features is not None else extract_native_features(frame)
+                    hints = [
+                        _build_occlusion_hint(world, f"T{idx + 1:05d}", n, cam_motion)
+                        if n > 0
+                        else None
+                        for idx in range(len(targets))
+                    ]
                     if target_pool is not None:
                         futures = [
                             target_pool.submit(
                                 tracker.observe,
                                 frame,
                                 features=shared_features[tracker._v2 is not None],
+                                occlusion_hint=hints[idx],
                             )
-                            for tracker in targets
+                            for idx, tracker in enumerate(targets)
                         ]
                         per_target = [fut.result() for fut in futures]
                     else:
                         per_target = [
-                            tracker.observe(frame, features=shared_features[tracker._v2 is not None])
-                            for tracker in targets
+                            tracker.observe(
+                                frame,
+                                features=shared_features[tracker._v2 is not None],
+                                occlusion_hint=hints[idx],
+                            )
+                            for idx, tracker in enumerate(targets)
                         ]
                     readings = []
                     for idx, items in enumerate(per_target):
@@ -1245,8 +1602,16 @@ def _analyze(source, db, mode, roi, stop, progress, limit, *, priors=None, memor
                 readings = target.observe(frame)
             elif detector:
                 readings = detector(frame)
+                for item in readings:
+                    sig = box_appearance_signature(frame, item["box"])
+                    if sig is not None:
+                        item["appearance"] = sig
             else:
                 readings = shape_observations(frame)
+                for item in readings:
+                    sig = box_appearance_signature(frame, item["box"])
+                    if sig is not None:
+                        item["appearance"] = sig
             rec = world.step(n, previous, readings, camera_motion=cam_motion)
             con.execute("INSERT INTO frames VALUES(?,?)", (n, encode(rec)))
             n += 1
